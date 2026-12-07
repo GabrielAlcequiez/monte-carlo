@@ -1,0 +1,6 @@
+﻿mode,cores,partition,median_ms,mean_ms,min_ms,compute_ms,halo_ms,sync_reduce_ms,speedup_vs_par1,speedup_vs_seq,efficiency_pct,grid_diff_cells,stats_exact_match
+Secuencial,1,1x1,1181.209,1178.813,1173.334,1181.209,0.000,0.000,1.0809,1.0000,100.00,0,True
+Paralelo,1,1x1,1276.773,1318.001,1276.241,1276.656,0.030,0.031,1.0000,0.9252,100.00,0,True
+Paralelo,2,2x1,877.002,870.739,803.117,862.449,0.059,14.306,1.4558,1.3469,72.79,0,True
+Paralelo,4,2x2,551.680,549.964,538.145,471.827,0.766,82.130,2.3143,2.1411,57.86,0,True
+Paralelo,8,4x2,298.885,300.454,295.626,255.416,0.544,39.961,4.2718,3.9521,53.40,0,True
