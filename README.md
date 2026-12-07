@@ -1,6 +1,6 @@
 # Simulación Monte-Carlo Paralela de Epidemias (Modelo SIRD 2-D)
 
-Implementación en **C# (.NET 10)** de un modelo epidemiológico estocástico **SIRD** (*Susceptible–Infectado–Recuperado–Muerto*) sobre una grilla bidimensional de **$1{,}000 \times 1{,}000$ celdas ($1{,}000{,}000$ personas)** durante **365 días**, comparando una versión secuencial de referencia contra una versión paralela con **descomposición en bloques 2-D, *ghost-cells* (halos de frontera) y reducción paralela en árbol binario**.
+Implementación en **C# (.NET 10)** de un modelo epidemiológico estocástico **SIRD** (*Susceptible–Infectado–Recuperado–Muerto*) sobre una grilla bidimensional de **$1{,}000 \times 1{,}000$ celdas ($1{,}000{,}000$ personas)** durante **365 días**, comparando una versión secuencial de referencia contra una versión paralela con **descomposición en bloques horizontales (`P × 1`), *ghost-cells* y reducción paralela en árbol binario** mediante `Parallel.For`.
 
 ---
 
@@ -16,25 +16,25 @@ monte-carlo/
 │   ├── SirdSequential.cs                  # Motor SIRD 2-D con doble búfer y borde fijo
 │   ├── FastRng.cs                         # PRNG determinista basado en contador (SplitMix64)
 │   └── ValidationTests.cs                 # 7 pruebas de validación en grillas pequeñas (11x11, 20x20)
-├── paralelo/                              # Código paralelo independiente
+├── paralelo/                              # Código paralelo independiente (Parallel.For + ghost-cells)
 │   ├── Paralelo.csproj
 │   ├── Program.cs                         # CLI paralelo (--cores 1|2|4|8)
-│   ├── GridPartitioner.cs                 # División de grilla 2-D en bloques equilibrados (Px × Py)
+│   ├── GridPartitioner.cs                 # División en P bloques horizontales equilibrados (P × 1)
 │   ├── SirdParallel.cs                    # Búferes locales por bloque + intercambio de ghost-cells
-│   ├── ParallelReducer.cs                 # FastBarrier (sense-reversing) + reducción en árbol binario
+│   ├── ParallelReducer.cs                 # Reducción paralela en árbol binario con Parallel.For
 │   └── FastRng.cs                         # Mismo PRNG determinista por coordenada (t, r, c)
-├── experimentos/                          # Suite de benchmarks, gráficas y generación de GIF
+├── experimentos/                          # Suite de benchmarks, gráficas (ScottPlot) y GIF (ImageSharp)
 │   ├── Experimentos.csproj
-│   ├── Program.cs                         # Ejecuta validación, strong scaling, CSVs, SVG y GIF
+│   ├── Program.cs                         # Orquesta validación, strong scaling, CSVs, PNGs y GIF
 │   ├── ScalingBenchmark.cs                # Strong scaling (1, 2, 4, 8 núcleos) + verificación exacta
-│   ├── ChartGenerator.cs                  # Gráficas vectoriales de speed-up y curvas SIRD
-│   └── GifSideBySideGenerator.cs          # Codificador GIF89a puro para animación side-by-side
+│   ├── ChartGenerator.cs                  # Gráficas PNG con ScottPlot 5 (speed-up y curvas SIRD)
+│   └── GifSideBySideGenerator.cs          # Animación GIF side-by-side con SixLabors.ImageSharp
 ├── resultados/                            # Entregables numéricos y visuales generados
 │   ├── strong_scaling.csv                 # Tiempos, desglose, speed-up y eficiencia
 │   ├── estadisticas_diarias_seq.csv       # Serie diaria S, I, R, D, acumulados y R_t (secuencial)
 │   ├── estadisticas_diarias_par.csv       # Serie diaria S, I, R, D, acumulados y R_t (paralelo 8 cores)
-│   ├── grafica_speedup.png / .svg         # Gráfica Strong Scaling (Speed-up + desglose por fase)
-│   ├── grafica_curvas_sird.png / .svg     # Curvas epidemiológicas SIRD + R_t
+│   ├── grafica_speedup.png                # Gráfica Strong Scaling (Speed-up + Amdahl + tiempo total)
+│   ├── grafica_curvas_sird.png            # Curvas epidemiológicas SIRD + R_t
 │   ├── brote_side_by_side.gif             # Animación comparando Secuencial vs. Paralelo (123 frames)
 │   └── preview_side_by_side_pico.png      # Fotograma de referencia cerca del pico (día 228)
 └── informe/                               # Informe técnico de 4 páginas
@@ -47,7 +47,9 @@ monte-carlo/
 ## Requisitos
 
 - **Windows 10/11 (x64)**
-- **.NET 10 SDK** (verificado con `.NET SDK 10.0.403`). No se requieren paquetes NuGet ni dependencias externas.
+- **.NET 10 SDK** (verificado con `.NET SDK 10.0.403`).
+- `secuencial/` y `paralelo/` **no usan dependencias externas**.
+- `experimentos/` usa **ScottPlot 5** (gráficas PNG) y **SixLabors.ImageSharp** (animación GIF), restaurados automáticamente por `dotnet build`.
 
 ---
 
@@ -70,7 +72,7 @@ dotnet run --project secuencial -c Release -- --validate --rows 1000 --cols 1000
 dotnet run --project paralelo -c Release -- --cores 8 --rows 1000 --cols 1000 --days 365 --csv resultados/estadisticas_diarias_par.csv
 ```
 
-### 4. Reproducir todos los experimentos (validación + strong scaling + CSVs + gráficas + GIF)
+### 4. Reproducir todos los experimentos (validación + strong scaling + CSVs + gráficas PNG + GIF)
 ```powershell
 dotnet run --project experimentos -c Release -- .
 ```
@@ -95,13 +97,13 @@ Hardware de prueba: **AMD Ryzen 5 7645HX** (6 núcleos físicos / 12 hilos SMT),
 
 ### 1. Strong Scaling ($1{,}000 \times 1{,}000$, 365 días, mediana de 3 corridas tras warm-up JIT)
 
-| Modo | Núcleos | Bloques | Mediana (ms) | Cómputo (ms) | Ghost-cells (ms) | Sync+Reducción (ms) | Speed-up ($T_1/T_p$) | Eficiencia | Diff vs. Seq |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Secuencial | 1 | `1×1` | 1,181.21 | 1,181.21 | 0.00 | 0.00 | 1.08× | 100.0% | 0 celdas |
-| Paralelo | 1 | `1×1` | 1,276.77 | 1,276.66 | 0.03 | 0.03 | **1.00×** | 100.0% | 0 celdas |
-| Paralelo | 2 | `2×1` | 877.00 | 862.45 | 0.06 | 14.31 | **1.46×** | 72.8% | 0 celdas |
-| Paralelo | 4 | `2×2` | 551.68 | 471.83 | 0.77 | 82.13 | **2.31×** | 57.9% | 0 celdas |
-| Paralelo | 8 | `4×2` | **298.89** | 255.42 | 0.54 | 39.96 | **4.27×** | 53.4% | **0 celdas** |
+| Modo | Núcleos | Bloques | Mediana (ms) | Cómputo (ms) | Ghost-cells (ms) | Reducción (ms) | Speed-up ($T_1/T_p$) | Speed-up ($T_{\text{seq}}/T_p$) | Eficiencia | Diff vs. Seq |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Secuencial | 1 | `1×1` | 1,453.87 | 1,453.87 | 0.00 | 0.00 | 0.91× | 1.00× | 100.0% | 0 celdas |
+| Paralelo | 1 | `1×1` | 1,319.03 | 1,318.71 | 0.01 | 0.24 | **1.00×** | 1.10× | 100.0% | 0 celdas |
+| Paralelo | 2 | `2×1` | 941.19 | 936.30 | 1.17 | 3.77 | **1.40×** | 1.54× | 70.1% | 0 celdas |
+| Paralelo | 4 | `4×1` | 529.50 | 525.72 | 0.99 | 2.72 | **2.49×** | 2.75× | 62.3% | 0 celdas |
+| Paralelo | 8 | `8×1` | **290.03** | 285.05 | 1.44 | 3.19 | **4.55×** | **5.01×** | 56.8% | **0 celdas** |
 
 ### 2. Resultados Epidemiológicos (idénticos en Secuencial y Paralelo)
 - **Población inicial:** $1{,}000{,}000$ personas ($108$ infectados iniciales en 12 focos $3 \times 3$).
@@ -114,5 +116,5 @@ Hardware de prueba: **AMD Ryzen 5 7645HX** (6 núcleos físicos / 12 hilos SMT),
 ### 3. Visualizaciones Generadas
 - **Gráfica de Strong Scaling:** [resultados/grafica_speedup.png](resultados/grafica_speedup.png)
 - **Curvas SIRD y $R_t$:** [resultados/grafica_curvas_sird.png](resultados/grafica_curvas_sird.png)
-- **Animación side-by-side:** [resultados/brote_side_by_side.gif](resultados/brote_side_by_side.gif)
+- **Animación side-by-side:** [resultados/brote_side_by_side.gif](resultados/brote_side_by_side.gif) (0.64 MB, 123 fotogramas)
 - **Informe completo (4 páginas):** [informe/informe_sir_paralelo.pdf](informe/informe_sir_paralelo.pdf)

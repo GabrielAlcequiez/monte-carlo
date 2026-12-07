@@ -1,362 +1,159 @@
-using System.Globalization;
-using System.Text;
+using ScottPlot;
 using Seq = MonteCarloSIR.Secuencial;
 
 namespace MonteCarloSIR.Experimentos;
 
 /// <summary>
-/// Genera gráficas vectoriales SVG de alta calidad (listas para rasterizar a PNG y embeber en el informe PDF):
-/// 1. Gráfica de Strong Scaling: Speed-up observado vs. ideal + desglose de tiempos por fase.
-/// 2. Gráfica de Curvas SIRD: evolución de S, I, R, D, infectados acumulados y R_t durante 365 días.
+/// Genera directamente las gráficas PNG de alta resolución usando ScottPlot 5:
+/// 1. Strong Scaling: Speed-up observado vs. ideal + ajuste Amdahl + tiempo total (ms).
+/// 2. Curvas epidemiológicas SIRD (S, I, R, D, acumulados) + número reproductivo R_t.
 /// </summary>
 public static class ChartGenerator
 {
-    public static void GenerateSpeedupSvg(string svgPath, List<ScalingRow> rows)
+    public static void GenerateSpeedupPng(string pngPath, List<ScalingRow> rows)
     {
         var parRows = rows.Where(r => r.Mode == "Paralelo").OrderBy(r => r.Cores).ToList();
-        var seqRow = rows.First(r => r.Mode == "Secuencial");
+        double[] cores = parRows.Select(r => (double)r.Cores).ToArray();
+        double[] spPar1 = parRows.Select(r => r.SpeedupVsPar1).ToArray();
+        double[] spSeq = parRows.Select(r => r.SpeedupVsSeq).ToArray();
+        double[] timesMs = parRows.Select(r => r.MedianTotalMs).ToArray();
 
-        int width = 1120;
-        int height = 470;
-        var sb = new StringBuilder();
-        sb.AppendLine($"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">""");
-        sb.AppendLine("""
-          <defs>
-            <style>
-              .bg { fill: #ffffff; }
-              .panel { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 10; }
-              .title { font-family: 'Segoe UI', Arial, sans-serif; font-size: 17px; font-weight: 700; fill: #0f172a; }
-              .subtitle { font-family: 'Segoe UI', Arial, sans-serif; font-size: 12px; fill: #475569; }
-              .axis-label { font-family: 'Segoe UI', Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #334155; }
-              .tick { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11px; fill: #475569; }
-              .val { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11.5px; font-weight: 700; fill: #0f172a; }
-              .legend { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11.5px; fill: #1e293b; }
-              .grid { stroke: #e2e8f0; stroke-width: 1; }
-              .axis { stroke: #64748b; stroke-width: 1.4; }
-            </style>
-          </defs>
-          <rect class="bg" x="0" y="0" width="1120" height="470"/>
-        """);
-
-        // =================== PANEL IZQUIERDO: SPEED-UP ===================
-        int lx = 20, ly = 18, lw = 525, lh = 434;
-        sb.AppendLine($"""  <rect class="panel" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>""");
-        sb.AppendLine($"""  <text class="title" x="{lx + 20}" y="{ly + 32}">Strong Scaling: Speed-up Observado vs. Ideal</text>""");
-        sb.AppendLine($"""  <text class="subtitle" x="{lx + 20}" y="{ly + 50}">Grilla 1,000 × 1,000 (1M personas) · 365 días · Mediana de 3 corridas</text>""");
-
-        double px0 = lx + 62, py0 = ly + 74, pw = 435, ph = 282;
-        double maxCore = 8.0;
-        double maxSpeedup = 8.5;
-
-        double MapX(double core) => px0 + ((core - 1.0) / (maxCore - 1.0)) * pw;
-        double MapY(double sp) => py0 + ph - (sp / maxSpeedup) * ph;
-
-        // Gridlines horizontales
-        for (int s = 0; s <= 8; s++)
-        {
-            double gy = MapY(s);
-            sb.AppendLine(F($"""  <line class="grid" x1="{px0}" y1="{gy}" x2="{px0 + pw}" y2="{gy}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{px0 - 10}" y="{gy + 4}" text-anchor="end">{s}x</text>"""));
-        }
-
-        // Gridlines verticales para 1, 2, 4, 8
-        foreach (int c in new[] { 1, 2, 4, 8 })
-        {
-            double gx = MapX(c);
-            sb.AppendLine(F($"""  <line class="grid" x1="{gx}" y1="{py0}" x2="{gx}" y2="{py0 + ph}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{gx}" y="{py0 + ph + 18}" text-anchor="middle">{c} core{(c > 1 ? "s" : "")}</text>"""));
-        }
-
-        // Ejes
-        sb.AppendLine(F($"""  <line class="axis" x1="{px0}" y1="{py0}" x2="{px0}" y2="{py0 + ph}"/>"""));
-        sb.AppendLine(F($"""  <line class="axis" x1="{px0}" y1="{py0 + ph}" x2="{px0 + pw}" y2="{py0 + ph}"/>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{px0 + pw / 2}" y="{py0 + ph + 40}" text-anchor="middle">Número de núcleos (P)</text>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{lx + 20}" y="{py0 + ph / 2}" text-anchor="middle" transform="rotate(-90 {lx + 20} {py0 + ph / 2})">Speed-up S(P) = T₁ / Tₚ</text>"""));
-
-        // Línea ideal S(p) = p
-        sb.AppendLine(F($"""  <line x1="{MapX(1)}" y1="{MapY(1)}" x2="{MapX(8)}" y2="{MapY(8)}" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,5"/>"""));
-
-        // Estimar fracción paralela efectiva f con Amdahl a partir del último punto (P=8)
-        double sp8 = parRows.Last().SpeedupVsPar1;
-        double p8 = parRows.Last().Cores;
+        // Ajuste por Ley de Amdahl usando el punto de 8 núcleos
+        double sp8 = spPar1[^1];
+        double p8 = cores[^1];
         double serialFrac = Math.Clamp((1.0 / sp8 - 1.0 / p8) / (1.0 - 1.0 / p8), 0.0, 0.99);
         double parallelFrac = 1.0 - serialFrac;
-        var amdahlPts = new StringBuilder();
-        for (int i = 0; i <= 35; i++)
-        {
-            double c = 1.0 + 7.0 * i / 35.0;
-            double sAmd = 1.0 / (serialFrac + parallelFrac / c);
-            amdahlPts.AppendFormat(CultureInfo.InvariantCulture, "{0:F1},{1:F1} ", MapX(c), MapY(sAmd));
-        }
-        sb.AppendLine($"""  <polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="3,3" points="{amdahlPts.ToString().Trim()}"/>""");
+        double[] amdahlX = Enumerable.Range(0, 36).Select(i => 1.0 + 7.0 * i / 35.0).ToArray();
+        double[] amdahlY = amdahlX.Select(c => 1.0 / (serialFrac + parallelFrac / c)).ToArray();
 
-        // Curva observada (T1_par / Tp)
-        var obsPts = string.Join(" ", parRows.Select(r => F($"{MapX(r.Cores)},{MapY(r.SpeedupVsPar1)}")));
-        sb.AppendLine($"""  <polyline fill="none" stroke="#2563eb" stroke-width="3" points="{obsPts}"/>""");
+        var plt = new Plot();
+        plt.FigureBackground.Color = Colors.White;
+        plt.DataBackground.Color = Color.FromHex("#F8FAFC");
 
-        // Curva vs Secuencial (T_seq / Tp)
-        var seqPts = string.Join(" ", parRows.Select(r => F($"{MapX(r.Cores)},{MapY(r.SpeedupVsSeq)}")));
-        sb.AppendLine($"""  <polyline fill="none" stroke="#10b981" stroke-width="2.2" points="{seqPts}"/>""");
+        // Barras de tiempo total en el eje Y derecho (fondo suave)
+        var bars = plt.Add.Bars(cores, timesMs);
+        bars.Axes.YAxis = plt.Axes.Right;
+        bars.Color = Color.FromHex("#93C5FD").WithAlpha(0.45);
+        bars.LegendText = "Tiempo total (ms, eje der.)";
+        foreach (var b in bars.Bars) b.Size = 0.55;
 
-        // Puntos y etiquetas
+        // Líneas de Speed-up en el eje Y izquierdo
+        var ideal = plt.Add.Scatter(new[] { 1.0, 8.0 }, new[] { 1.0, 8.0 });
+        ideal.LegendText = "Speed-up ideal (S = P)";
+        ideal.Color = Color.FromHex("#94A3B8");
+        ideal.LineWidth = 2;
+        ideal.LinePattern = LinePattern.Dashed;
+        ideal.MarkerSize = 0;
+
+        var amdahl = plt.Add.Scatter(amdahlX, amdahlY);
+        amdahl.LegendText = $"Ley de Amdahl (f = {parallelFrac * 100:F1}%)";
+        amdahl.Color = Color.FromHex("#F59E0B");
+        amdahl.LineWidth = 2;
+        amdahl.LinePattern = LinePattern.Dotted;
+        amdahl.MarkerSize = 0;
+
+        var obsPar1 = plt.Add.Scatter(cores, spPar1);
+        obsPar1.LegendText = "Speed-up vs. 1 core paralelo (T₁/Tₚ)";
+        obsPar1.Color = Color.FromHex("#2563EB");
+        obsPar1.LineWidth = 3;
+        obsPar1.MarkerSize = 8;
+
+        var obsSeq = plt.Add.Scatter(cores, spSeq);
+        obsSeq.LegendText = "Speed-up vs. secuencial (Tₛ/Tₚ)";
+        obsSeq.Color = Color.FromHex("#10B981");
+        obsSeq.LineWidth = 2.2f;
+        obsSeq.MarkerSize = 6;
+
+        // Etiquetas de valor en cada punto
         foreach (var r in parRows)
         {
-            double cx = MapX(r.Cores);
-            double cy = MapY(r.SpeedupVsPar1);
-            sb.AppendLine(F($"""  <circle cx="{cx}" cy="{cy}" r="5.5" fill="#2563eb" stroke="#ffffff" stroke-width="2"/>"""));
-            sb.AppendLine(F($"""  <text class="val" x="{cx}" y="{cy - 11}" text-anchor="middle">{r.SpeedupVsPar1:F2}x</text>"""));
+            var txt = plt.Add.Text($"{r.SpeedupVsPar1:F2}x\n({r.MedianTotalMs:F0} ms)", r.Cores, r.SpeedupVsPar1 + 0.35);
+            txt.LabelFontSize = 11;
+            txt.LabelBold = true;
+            txt.LabelFontColor = Color.FromHex("#0F172A");
+            txt.LabelAlignment = Alignment.LowerCenter;
         }
 
-        // Leyenda izquierda
-        int legX = (int)px0 + 14, legY = (int)py0 + 12;
-        sb.AppendLine($"""  <rect x="{legX}" y="{legY}" width="228" height="84" rx="6" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>""");
-        sb.AppendLine($"""  <line x1="{legX + 10}" y1="{legY + 18}" x2="{legX + 34}" y2="{legY + 18}" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,4"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{legX + 42}" y="{legY + 22}">Speed-up ideal (S = P)</text>""");
-        sb.AppendLine($"""  <line x1="{legX + 10}" y1="{legY + 38}" x2="{legX + 34}" y2="{legY + 38}" stroke="#2563eb" stroke-width="3"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{legX + 42}" y="{legY + 42}">Observado vs. 1 core par (T₁/Tₚ)</text>""");
-        sb.AppendLine($"""  <line x1="{legX + 10}" y1="{legY + 56}" x2="{legX + 34}" y2="{legY + 56}" stroke="#10b981" stroke-width="2.2"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{legX + 42}" y="{legY + 60}">Observado vs. secuencial (Tₛ/Tₚ)</text>""");
-        sb.AppendLine($"""  <line x1="{legX + 10}" y1="{legY + 74}" x2="{legX + 34}" y2="{legY + 74}" stroke="#f59e0b" stroke-width="2" stroke-dasharray="3,3"/>""");
-        sb.AppendLine(F($"""  <text class="legend" x="{legX + 42}" y="{legY + 78}">Ajuste Amdahl (f = {parallelFrac * 100:F1}%)</text>"""));
+        plt.Title("Strong Scaling (1,000 × 1,000 · 365 días): Speed-up y Tiempo Total");
+        plt.XLabel("Número de núcleos (P)");
+        plt.YLabel("Speed-up S(P)");
+        plt.Axes.Right.Label.Text = "Tiempo total (ms)";
+        plt.Axes.Bottom.SetTicks(cores, ["1 core\n(1×1)", "2 cores\n(2×1)", "4 cores\n(4×1)", "8 cores\n(8×1)"]);
+        plt.Axes.SetLimitsX(0.3, 8.7);
+        plt.Axes.SetLimitsY(0, 8.5, plt.Axes.Left);
+        plt.Axes.SetLimitsY(0, Math.Ceiling(timesMs.Max() / 200.0) * 200.0 + 200.0, plt.Axes.Right);
+        plt.ShowLegend(Alignment.UpperLeft);
 
-        // =================== PANEL DERECHO: TIEMPO TOTAL Y DESGLOSE ===================
-        int rx = 565, ry = 18, rw = 535, rh = 434;
-        sb.AppendLine($"""  <rect class="panel" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>""");
-        sb.AppendLine($"""  <text class="title" x="{rx + 20}" y="{ry + 32}">Tiempo Total y Desglose por Fase (ms)</text>""");
-        sb.AppendLine($"""  <text class="subtitle" x="{rx + 20}" y="{ry + 50}">Cómputo local vs. Ghost-cells vs. Sincronización/Reducción (+ Eficiencia)</text>""");
-
-        double bx0 = rx + 68, by0 = ry + 78, bw = 440, bh = 278;
-        double maxMs = Math.Ceiling(Math.Max(seqRow.MedianTotalMs, parRows.Max(r => r.MedianTotalMs)) / 200.0) * 200.0;
-        if (maxMs < 400) maxMs = 400;
-
-        double MapBarY(double ms) => by0 + bh - (ms / maxMs) * bh;
-
-        int yTicks = 5;
-        for (int i = 0; i <= yTicks; i++)
-        {
-            double msVal = maxMs * i / yTicks;
-            double gy = MapBarY(msVal);
-            sb.AppendLine(F($"""  <line class="grid" x1="{bx0}" y1="{gy}" x2="{bx0 + bw}" y2="{gy}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{bx0 - 10}" y="{gy + 4}" text-anchor="end">{msVal:F0}</text>"""));
-        }
-
-        sb.AppendLine(F($"""  <line class="axis" x1="{bx0}" y1="{by0}" x2="{bx0}" y2="{by0 + bh}"/>"""));
-        sb.AppendLine(F($"""  <line class="axis" x1="{bx0}" y1="{by0 + bh}" x2="{bx0 + bw}" y2="{by0 + bh}"/>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{rx + 20}" y="{by0 + bh / 2}" text-anchor="middle" transform="rotate(-90 {rx + 20} {by0 + bh / 2})">Tiempo de ejecución (ms)</text>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{bx0 + bw / 2}" y="{by0 + bh + 42}" text-anchor="middle">Configuración de ejecución</text>"""));
-
-        var barItems = new List<(string Label, string Sub, ScalingRow Row)>
-        {
-            ("Seq", "1×1", seqRow),
-            ("Par 1", "1×1", parRows[0]),
-            ("Par 2", "2×1", parRows[1]),
-            ("Par 4", "2×2", parRows[2]),
-            ("Par 8", "4×2", parRows[3]),
-        };
-
-        double slotW = bw / barItems.Count;
-        double barW = slotW * 0.56;
-
-        for (int i = 0; i < barItems.Count; i++)
-        {
-            var (label, sub, r) = barItems[i];
-            double centerX = bx0 + slotW * (i + 0.5);
-            double x = centerX - barW / 2.0;
-
-            double compMs = r.Mode == "Secuencial" ? r.MedianTotalMs : Math.Min(r.ComputeMs, r.MedianTotalMs);
-            double haloMs = r.Mode == "Secuencial" ? 0.0 : r.HaloMs;
-            double syncMs = r.Mode == "Secuencial" ? 0.0 : Math.Max(0.0, r.MedianTotalMs - compMs - haloMs);
-
-            double hComp = (compMs / maxMs) * bh;
-            double hHalo = (haloMs / maxMs) * bh;
-            double hSync = (syncMs / maxMs) * bh;
-
-            double yComp = by0 + bh - hComp;
-            double yHalo = yComp - hHalo;
-            double ySync = yHalo - hSync;
-
-            string compFill = r.Mode == "Secuencial" ? "#64748b" : "#3b82f6";
-            sb.AppendLine(F($"""  <rect x="{x}" y="{yComp}" width="{barW}" height="{hComp}" fill="{compFill}"/>"""));
-            if (hHalo > 0.3)
-                sb.AppendLine(F($"""  <rect x="{x}" y="{yHalo}" width="{barW}" height="{hHalo}" fill="#f59e0b"/>"""));
-            if (hSync > 0.3)
-                sb.AppendLine(F($"""  <rect x="{x}" y="{ySync}" width="{barW}" height="{hSync}" fill="#ef4444"/>"""));
-
-            double topY = MapBarY(r.MedianTotalMs);
-            sb.AppendLine(F($"""  <text class="val" x="{centerX}" y="{topY - 18}" text-anchor="middle">{r.MedianTotalMs:F0} ms</text>"""));
-            if (r.Mode == "Paralelo")
-                sb.AppendLine(F($"""  <text class="tick" x="{centerX}" y="{topY - 5}" text-anchor="middle" fill="#0f766e" font-weight="600">E={r.EfficiencyPct:F0}%</text>"""));
-
-            sb.AppendLine(F($"""  <text class="tick" x="{centerX}" y="{by0 + bh + 16}" text-anchor="middle" font-weight="600">{label}</text>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{centerX}" y="{by0 + bh + 29}" text-anchor="middle">({sub})</text>"""));
-        }
-
-        // Leyenda derecha
-        int rLegX = (int)(bx0 + bw - 220), rLegY = (int)by0 + 6;
-        sb.AppendLine($"""  <rect x="{rLegX}" y="{rLegY}" width="212" height="72" rx="6" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>""");
-        sb.AppendLine($"""  <rect x="{rLegX + 10}" y="{rLegY + 11}" width="12" height="12" fill="#3b82f6"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{rLegX + 28}" y="{rLegY + 21}">Cómputo local de celdas</text>""");
-        sb.AppendLine($"""  <rect x="{rLegX + 10}" y="{rLegY + 30}" width="12" height="12" fill="#f59e0b"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{rLegX + 28}" y="{rLegY + 40}">Intercambio Ghost-cells</text>""");
-        sb.AppendLine($"""  <rect x="{rLegX + 10}" y="{rLegY + 49}" width="12" height="12" fill="#ef4444"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{rLegX + 28}" y="{rLegY + 59}">Barreras + Reducción árbol</text>""");
-
-        sb.AppendLine("</svg>");
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(svgPath))!);
-        File.WriteAllText(svgPath, sb.ToString(), Encoding.UTF8);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(pngPath))!);
+        plt.SavePng(pngPath, 1080, 500);
     }
 
-    public static void GenerateEpidemicCurvesSvg(string svgPath, Seq.DailyStats[] history, double empiricalR0, long peakInfected, int peakDay)
+    public static void GenerateEpidemicCurvesPng(string pngPath, Seq.DailyStats[] history, double empiricalR0, long peakInfected, int peakDay)
     {
-        int width = 1120;
-        int height = 460;
-        int maxDay = history[^1].Day;
         double pop = history[0].Susceptible + history[0].Infected + history[0].Recovered + history[0].Dead;
+        double[] days = history.Select(d => (double)d.Day).ToArray();
+        double[] pctS = history.Select(d => 100.0 * d.Susceptible / pop).ToArray();
+        double[] pctI = history.Select(d => 100.0 * d.Infected / pop).ToArray();
+        double[] pctR = history.Select(d => 100.0 * d.Recovered / pop).ToArray();
+        double[] pctD = history.Select(d => 100.0 * d.Dead / pop).ToArray();
+        double[] pctCum = history.Select(d => 100.0 * d.CumulativeInfected / pop).ToArray();
 
-        var sb = new StringBuilder();
-        sb.AppendLine($"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">""");
-        sb.AppendLine("""
-          <defs>
-            <style>
-              .bg { fill: #ffffff; }
-              .panel { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 10; }
-              .title { font-family: 'Segoe UI', Arial, sans-serif; font-size: 16.5px; font-weight: 700; fill: #0f172a; }
-              .subtitle { font-family: 'Segoe UI', Arial, sans-serif; font-size: 12px; fill: #475569; }
-              .axis-label { font-family: 'Segoe UI', Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #334155; }
-              .tick { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11px; fill: #475569; }
-              .legend { font-family: 'Segoe UI', Arial, sans-serif; font-size: 11.5px; fill: #1e293b; }
-              .grid { stroke: #e2e8f0; stroke-width: 1; }
-              .axis { stroke: #64748b; stroke-width: 1.4; }
-            </style>
-          </defs>
-          <rect class="bg" x="0" y="0" width="1120" height="460"/>
-        """);
-
-        // =================== PANEL IZQUIERDO: CURVAS S, I, R, D y ACUM ===================
-        int lx = 20, ly = 18, lw = 530, lh = 424;
-        sb.AppendLine($"""  <rect class="panel" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>""");
-        sb.AppendLine($"""  <text class="title" x="{lx + 20}" y="{ly + 32}">Dinámica Epidemiológica SIRD (365 días)</text>""");
-        sb.AppendLine($"""  <text class="subtitle" x="{lx + 20}" y="{ly + 50}">Población N = 1,000,000 · Pico activo: {peakInfected:N0} infectados (día {peakDay})</text>""");
-
-        double px0 = lx + 68, py0 = ly + 72, pw = 438, ph = 278;
-        double MapDayX(int d) => px0 + (d / (double)maxDay) * pw;
-        double MapPopY(double v) => py0 + ph - (v / pop) * ph;
-
-        for (int i = 0; i <= 5; i++)
+        // Media móvil de 7 días para R_t (desde día 5 para lectura limpia)
+        var rtDays = new List<double>();
+        var rtVals = new List<double>();
+        for (int i = 5; i < history.Length; i++)
         {
-            double frac = i / 5.0;
-            double gy = MapPopY(frac * pop);
-            sb.AppendLine(F($"""  <line class="grid" x1="{px0}" y1="{gy}" x2="{px0 + pw}" y2="{gy}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{px0 - 8}" y="{gy + 4}" text-anchor="end">{frac * 100:F0}%</text>"""));
-        }
-        foreach (int d in new[] { 0, 60, 120, 180, 240, 300, 365 })
-        {
-            double gx = MapDayX(d);
-            sb.AppendLine(F($"""  <line class="grid" x1="{gx}" y1="{py0}" x2="{gx}" y2="{py0 + ph}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{gx}" y="{py0 + ph + 17}" text-anchor="middle">{d}</text>"""));
+            int s = Math.Max(1, i - 3), e = Math.Min(history.Length - 1, i + 3);
+            double avg = 0;
+            for (int k = s; k <= e; k++) avg += history[k].EffectiveR;
+            rtDays.Add(history[i].Day);
+            rtVals.Add(Math.Min(3.5, avg / (e - s + 1)));
         }
 
-        sb.AppendLine(F($"""  <line class="axis" x1="{px0}" y1="{py0}" x2="{px0}" y2="{py0 + ph}"/>"""));
-        sb.AppendLine(F($"""  <line class="axis" x1="{px0}" y1="{py0 + ph}" x2="{px0 + pw}" y2="{py0 + ph}"/>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{px0 + pw / 2}" y="{py0 + ph + 39}" text-anchor="middle">Día de simulación</text>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{lx + 20}" y="{py0 + ph / 2}" text-anchor="middle" transform="rotate(-90 {lx + 20} {py0 + ph / 2})">Porcentaje de la población (%)</text>"""));
+        var plt = new Plot();
+        plt.FigureBackground.Color = Colors.White;
+        plt.DataBackground.Color = Color.FromHex("#F8FAFC");
 
-        string Poly(Func<Seq.DailyStats, double> sel) =>
-            string.Join(" ", history.Where((_, i) => i % 2 == 0 || i == history.Length - 1)
-                .Select(d => F($"{MapDayX(d.Day)},{MapPopY(sel(d))}")));
-
-        sb.AppendLine($"""  <polyline fill="none" stroke="#64748b" stroke-width="2.4" points="{Poly(d => d.Susceptible)}"/>""");
-        sb.AppendLine($"""  <polyline fill="none" stroke="#16a34a" stroke-width="2.4" points="{Poly(d => d.Recovered)}"/>""");
-        sb.AppendLine($"""  <polyline fill="none" stroke="#ef4444" stroke-width="2.8" points="{Poly(d => d.Infected)}"/>""");
-        sb.AppendLine($"""  <polyline fill="none" stroke="#111827" stroke-width="2.2" points="{Poly(d => d.Dead)}"/>""");
-        sb.AppendLine($"""  <polyline fill="none" stroke="#9333ea" stroke-width="2" stroke-dasharray="5,4" points="{Poly(d => d.CumulativeInfected)}"/>""");
-
-        // Marcador del pico
-        double pkX = MapDayX(peakDay), pkY = MapPopY(peakInfected);
-        sb.AppendLine(F($"""  <circle cx="{pkX}" cy="{pkY}" r="4.5" fill="#ef4444" stroke="#ffffff" stroke-width="1.5"/>"""));
-
-        // Leyenda izquierda
-        int lgX = (int)px0 + 12, lgY = (int)py0 + 96;
-        sb.AppendLine($"""  <rect x="{lgX}" y="{lgY}" width="166" height="98" rx="6" fill="#ffffff" fill-opacity="0.90" stroke="#cbd5e1"/>""");
-        sb.AppendLine($"""  <line x1="{lgX + 10}" y1="{lgY + 16}" x2="{lgX + 30}" y2="{lgY + 16}" stroke="#64748b" stroke-width="2.4"/><text class="legend" x="{lgX + 37}" y="{lgY + 20}">Susceptibles (S)</text>""");
-        sb.AppendLine($"""  <line x1="{lgX + 10}" y1="{lgY + 34}" x2="{lgX + 30}" y2="{lgY + 34}" stroke="#ef4444" stroke-width="2.8"/><text class="legend" x="{lgX + 37}" y="{lgY + 38}">Infectados (I)</text>""");
-        sb.AppendLine($"""  <line x1="{lgX + 10}" y1="{lgY + 52}" x2="{lgX + 30}" y2="{lgY + 52}" stroke="#16a34a" stroke-width="2.4"/><text class="legend" x="{lgX + 37}" y="{lgY + 56}">Recuperados (R)</text>""");
-        sb.AppendLine($"""  <line x1="{lgX + 10}" y1="{lgY + 70}" x2="{lgX + 30}" y2="{lgY + 70}" stroke="#111827" stroke-width="2.2"/><text class="legend" x="{lgX + 37}" y="{lgY + 74}">Fallecidos (D)</text>""");
-        sb.AppendLine($"""  <line x1="{lgX + 10}" y1="{lgY + 88}" x2="{lgX + 30}" y2="{lgY + 88}" stroke="#9333ea" stroke-width="2" stroke-dasharray="4,3"/><text class="legend" x="{lgX + 37}" y="{lgY + 92}">Inf. acumulados</text>""");
-
-        // =================== PANEL DERECHO: R_t E INFECTADOS ACTIVOS ===================
-        int rx = 570, ry = 18, rw = 530, rh = 424;
-        sb.AppendLine($"""  <rect class="panel" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>""");
-        sb.AppendLine($"""  <text class="title" x="{rx + 20}" y="{ry + 32}">Número Reproductivo Efectivo (Rₜ) e Incidencia</text>""");
-        sb.AppendLine(F($"""  <text class="subtitle" x="{rx + 20}" y="{ry + 50}">R₀ empírico inicial = {empiricalR0:F2} · Reducción paralela diaria de estadísticas globales</text>"""));
-
-        double qx0 = rx + 62, qy0 = ry + 72, qw = 438, qh = 278;
-        double maxRt = 3.5;
-        double maxNewInf = Math.Max(1.0, history.Max(d => d.NewInfections));
-
-        double MapDayX2(int d) => qx0 + (d / (double)maxDay) * qw;
-        double MapRtY(double rt) => qy0 + qh - (Math.Min(rt, maxRt) / maxRt) * qh;
-        double MapIncY(double inc) => qy0 + qh - (inc / (maxNewInf * 1.15)) * qh;
-
-        for (int i = 0; i <= 7; i++)
+        void AddCurve(double[] y, string label, string hex, float width = 2.4f, LinePattern? pattern = null)
         {
-            double val = i * 0.5;
-            double gy = MapRtY(val);
-            sb.AppendLine(F($"""  <line class="grid" x1="{qx0}" y1="{gy}" x2="{qx0 + qw}" y2="{gy}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{qx0 - 8}" y="{gy + 4}" text-anchor="end">{val:F1}</text>"""));
-        }
-        foreach (int d in new[] { 0, 60, 120, 180, 240, 300, 365 })
-        {
-            double gx = MapDayX2(d);
-            sb.AppendLine(F($"""  <line class="grid" x1="{gx}" y1="{qy0}" x2="{gx}" y2="{qy0 + qh}"/>"""));
-            sb.AppendLine(F($"""  <text class="tick" x="{gx}" y="{qy0 + qh + 17}" text-anchor="middle">{d}</text>"""));
+            var s = plt.Add.Scatter(days, y);
+            s.LegendText = label;
+            s.Color = Color.FromHex(hex);
+            s.LineWidth = width;
+            s.LinePattern = pattern ?? LinePattern.Solid;
+            s.MarkerSize = 0;
         }
 
-        // Área sombreada de incidencia diaria (nuevos contagios) escalada de fondo
-        var areaSb = new StringBuilder();
-        areaSb.AppendFormat(CultureInfo.InvariantCulture, "{0:F1},{1:F1} ", MapDayX2(0), qy0 + qh);
-        for (int i = 1; i < history.Length; i += 2)
-        {
-            areaSb.AppendFormat(CultureInfo.InvariantCulture, "{0:F1},{1:F1} ", MapDayX2(history[i].Day), MapIncY(history[i].NewInfections));
-        }
-        areaSb.AppendFormat(CultureInfo.InvariantCulture, "{0:F1},{1:F1}", MapDayX2(maxDay), qy0 + qh);
-        sb.AppendLine($"""  <polygon fill="#fecaca" fill-opacity="0.55" points="{areaSb}"/>""");
+        AddCurve(pctS, "Susceptibles (S)", "#64748B");
+        AddCurve(pctI, "Infectados activos (I)", "#EF4444", 3.0f);
+        AddCurve(pctR, "Recuperados (R)", "#16A34A");
+        AddCurve(pctD, "Fallecidos (D)", "#111827");
+        AddCurve(pctCum, "Infectados acumulados", "#9333EA", 2.0f, LinePattern.Dashed);
 
-        // Línea umbral R_t = 1.0
-        double yOne = MapRtY(1.0);
-        sb.AppendLine(F($"""  <line x1="{qx0}" y1="{yOne}" x2="{qx0 + qw}" y2="{yOne}" stroke="#dc2626" stroke-width="1.6" stroke-dasharray="6,4"/>"""));
-        sb.AppendLine(F($"""  <text class="tick" x="{qx0 + qw - 6}" y="{yOne - 5}" text-anchor="end" fill="#dc2626" font-weight="700">Umbral epidémico Rₜ = 1.0</text>"""));
+        // R_t en el eje Y derecho
+        var rtCurve = plt.Add.Scatter(rtDays.ToArray(), rtVals.ToArray());
+        rtCurve.Axes.YAxis = plt.Axes.Right;
+        rtCurve.LegendText = $"Rₜ media móvil 7d (R₀ = {empiricalR0:F2}, eje der.)";
+        rtCurve.Color = Color.FromHex("#0284C7");
+        rtCurve.LineWidth = 2.2f;
+        rtCurve.MarkerSize = 0;
 
-        // Curva R_t (media móvil de 7 días para lectura limpia + serie cruda desde día 5)
-        var rtPts = new StringBuilder();
-        for (int i = 5; i < history.Length; i += 2)
-        {
-            int wStart = Math.Max(1, i - 3);
-            int wEnd = Math.Min(history.Length - 1, i + 3);
-            double avgRt = 0;
-            for (int k = wStart; k <= wEnd; k++) avgRt += history[k].EffectiveR;
-            avgRt /= (wEnd - wStart + 1);
-            rtPts.AppendFormat(CultureInfo.InvariantCulture, "{0:F1},{1:F1} ", MapDayX2(history[i].Day), MapRtY(avgRt));
-        }
-        sb.AppendLine($"""  <polyline fill="none" stroke="#0284c7" stroke-width="2.6" points="{rtPts.ToString().Trim()}"/>""");
+        var rtOne = plt.Add.HorizontalLine(1.0);
+        rtOne.Axes.YAxis = plt.Axes.Right;
+        rtOne.Color = Color.FromHex("#DC2626").WithAlpha(0.7);
+        rtOne.LineWidth = 1.5f;
+        rtOne.LinePattern = LinePattern.Dashed;
 
-        sb.AppendLine(F($"""  <line class="axis" x1="{qx0}" y1="{qy0}" x2="{qx0}" y2="{qy0 + qh}"/>"""));
-        sb.AppendLine(F($"""  <line class="axis" x1="{qx0}" y1="{qy0 + qh}" x2="{qx0 + qw}" y2="{qy0 + qh}"/>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{qx0 + qw / 2}" y="{qy0 + qh + 39}" text-anchor="middle">Día de simulación</text>"""));
-        sb.AppendLine(F($"""  <text class="axis-label" x="{rx + 20}" y="{qy0 + qh / 2}" text-anchor="middle" transform="rotate(-90 {rx + 20} {qy0 + qh / 2})">Número reproductivo efectivo Rₜ</text>"""));
+        plt.Title($"Dinámica SIRD (N = 1,000,000 · 365 días) — Pico: {peakInfected:N0} (día {peakDay}) · R₀ = {empiricalR0:F2}");
+        plt.XLabel("Día de simulación");
+        plt.YLabel("Porcentaje de la población (%)");
+        plt.Axes.Right.Label.Text = "Número reproductivo efectivo Rₜ";
+        plt.Axes.SetLimitsX(0, 365);
+        plt.Axes.SetLimitsY(0, 102, plt.Axes.Left);
+        plt.Axes.SetLimitsY(0, 3.6, plt.Axes.Right);
+        plt.ShowLegend(Alignment.MiddleLeft);
 
-        // Leyenda derecha
-        int rlgX = (int)(qx0 + qw - 210), rlgY = (int)qy0 + 10;
-        sb.AppendLine($"""  <rect x="{rlgX}" y="{rlgY}" width="202" height="58" rx="6" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>""");
-        sb.AppendLine($"""  <line x1="{rlgX + 10}" y1="{rlgY + 18}" x2="{rlgX + 30}" y2="{rlgY + 18}" stroke="#0284c7" stroke-width="2.6"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{rlgX + 36}" y="{rlgY + 22}">Rₜ (media móvil 7 días)</text>""");
-        sb.AppendLine($"""  <rect x="{rlgX + 10}" y="{rlgY + 32}" width="20" height="12" fill="#fecaca" stroke="#ef4444" stroke-width="0.7"/>""");
-        sb.AppendLine($"""  <text class="legend" x="{rlgX + 36}" y="{rlgY + 42}">Incidencia diaria (escala rel.)</text>""");
-
-        sb.AppendLine("</svg>");
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(svgPath))!);
-        File.WriteAllText(svgPath, sb.ToString(), Encoding.UTF8);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(pngPath))!);
+        plt.SavePng(pngPath, 1080, 500);
     }
-
-    private static string F(FormattableString s) => s.ToString(CultureInfo.InvariantCulture);
 }

@@ -38,22 +38,18 @@ public readonly record struct DailyStats(
     double EffectiveR
 );
 
-/// <summary>
-/// Desglose de tiempos promedio por trabajador para análisis de escalabilidad (Ley de Amdahl).
-/// </summary>
 public readonly record struct PhaseTimings(
     double TotalMs,
     double HaloExchangeMs,
     double ComputeMs,
-    double SyncAndReduceMs
+    double ReduceMs
 );
 
 public sealed class ParallelRunResult
 {
     public required SirdConfig Config { get; init; }
     public required int Cores { get; init; }
-    public required int BlockRows { get; init; }
-    public required int BlockCols { get; init; }
+    public required int BlockCount { get; init; }
     public required byte[] FinalGrid { get; init; }
     public required DailyStats[] History { get; init; }
     public required double EmpiricalR0 { get; init; }
@@ -63,8 +59,8 @@ public sealed class ParallelRunResult
 }
 
 /// <summary>
-/// Búfer local de un bloque con halo explícito de 1 celda (ghost-cells) en los 4 lados y 4 esquinas.
-/// Tamaño físico: (RowCount + 2) × (ColCount + 2).
+/// Memoria local de un bloque con 1 fila fantasma arriba (r = 0) y 1 fila fantasma abajo (r = RowCount + 1),
+/// más 1 columna de borde fijo a cada lado para simplificar la vecindad de Moore sin 'if' de límites.
 /// </summary>
 internal sealed class BlockBuffer
 {
@@ -86,11 +82,10 @@ internal sealed class BlockBuffer
 }
 
 /// <summary>
-/// Motor paralelo del modelo SIRD 2-D:
-/// - Descomposición de dominio 2-D en bloques con memoria local independiente.
-/// - Intercambio explícito de ghost-cells (filas, columnas y esquinas fronterizas) cada día.
-/// - Hilos dedicados persistentes sincronizados mediante Barrier.
-/// - Reducción paralela en árbol binario de estadísticas globales (acumulados y R0/Rt).
+/// Motor paralelo simplificado y legible del modelo SIRD 2-D:
+/// 1. Divide la grilla en P bloques horizontales con memoria local independiente.
+/// 2. Cada día intercambia ghost-cells (fila superior e inferior) en paralelo con Parallel.For.
+/// 3. Actualiza todos los bloques en paralelo y consolida las estadísticas globales con reducción en árbol.
 /// </summary>
 public sealed class SirdParallelEngine
 {
@@ -107,9 +102,7 @@ public sealed class SirdParallelEngine
         _config = config;
         _infectProbByNeighbors = new double[9];
         for (int k = 0; k <= 8; k++)
-        {
             _infectProbByNeighbors[k] = 1.0 - Math.Pow(1.0 - config.PInfect, k);
-        }
     }
 
     public static byte[] CreateInitialGrid(int rows, int cols)
@@ -135,12 +128,8 @@ public sealed class SirdParallelEngine
             int cr = Math.Clamp((int)(rows * ry), 1, rows - 2);
             int cc = Math.Clamp((int)(cols * rx), 1, cols - 2);
             for (int dr = -1; dr <= 1; dr++)
-            {
                 for (int dc = -1; dc <= 1; dc++)
-                {
                     grid[(cr + dr) * cols + (cc + dc)] = CellState.Infected;
-                }
-            }
         }
 
         return grid;
@@ -157,17 +146,14 @@ public sealed class SirdParallelEngine
         int rows = _config.Rows;
         int cols = _config.Cols;
         byte[] source = initialGrid ?? CreateInitialGrid(rows, cols);
-        if (source.Length != rows * cols)
-            throw new ArgumentException($"La grilla inicial debe tener {rows * cols} elementos.");
 
-        var (descriptors, blockRows, blockCols) = GridPartitioner.Partition(rows, cols, cores);
-        int workerCount = descriptors.Length;
-        var buffers = new BlockBuffer[workerCount];
-
+        // 1. Particionar la grilla en bloques y cargar sus búferes locales
+        var descriptors = GridPartitioner.Partition(rows, cols, cores);
+        int blockCount = descriptors.Length;
+        var buffers = new BlockBuffer[blockCount];
         long initS = 0, initI = 0, initR = 0, initD = 0;
 
-        // Distribuir la grilla inicial en los búferes locales de cada bloque (interior [1..RowCount, 1..ColCount])
-        for (int b = 0; b < workerCount; b++)
+        for (int b = 0; b < blockCount; b++)
         {
             var buf = new BlockBuffer(descriptors[b]);
             buffers[b] = buf;
@@ -175,13 +161,13 @@ public sealed class SirdParallelEngine
 
             for (int lr = 0; lr < d.RowCount; lr++)
             {
-                int srcOff = (d.RowStart + lr) * cols + d.ColStart;
+                int srcOff = (d.RowStart + lr) * cols;
                 int dstOff = (lr + 1) * buf.Stride + 1;
-                Buffer.BlockCopy(source, srcOff, buf.Current, dstOff, d.ColCount);
+                Buffer.BlockCopy(source, srcOff, buf.Current, dstOff, cols);
 
-                for (int lc = 0; lc < d.ColCount; lc++)
+                for (int c = 0; c < cols; c++)
                 {
-                    switch (source[srcOff + lc])
+                    switch (source[srcOff + c])
                     {
                         case CellState.Susceptible: initS++; break;
                         case CellState.Infected: initI++; break;
@@ -194,373 +180,225 @@ public sealed class SirdParallelEngine
 
         var history = new DailyStats[_config.Days + 1];
         long cumulativeInfected = initI;
-        history[0] = new DailyStats(
-            Day: 0,
-            Susceptible: initS,
-            Infected: initI,
-            Recovered: initR,
-            Dead: initD,
-            NewInfections: 0,
-            NewRecovered: 0,
-            NewDeaths: 0,
-            CumulativeInfected: cumulativeInfected,
-            EffectiveR: 0.0
-        );
+        history[0] = new DailyStats(0, initS, initI, initR, initD, 0, 0, 0, cumulativeInfected, 0.0);
 
         if (onSnapshot is not null && snapshotInterval > 0)
-        {
             onSnapshot(0, AssembleGlobalGrid(buffers, rows, cols), rows, cols, history[0]);
-        }
 
-        var partials = new BlockDailyPartial[workerCount];
-        long[] haloTicks = new long[workerCount];
-        long[] computeTicks = new long[workerCount];
-        long[] syncReduceTicks = new long[workerCount];
+        var parallelOptions = new ParallelOptions { MaxDegreeOfParallelism = cores };
+        var partials = new BlockDailyPartial[blockCount];
 
-        double pDie = _config.PDie;
-        double pDiePlusRec = _config.PDie + _config.PRecover;
         double removalRate = _config.PRecover + _config.PDie;
-        ulong seed = _config.Seed;
-        double[] infectProb = _infectProbByNeighbors;
         double totalPop = (double)rows * cols;
-
+        long prevInfected = initI;
         long peakInfected = initI;
         int peakDay = 0;
-        long prevInfected = initI;
-        double r0Numerator = 0.0;
-        double r0Denominator = 0.0;
+        double r0Num = 0.0, r0Den = 0.0;
 
-        var barrier = workerCount > 1 ? new FastBarrier(workerCount) : null;
+        long haloTicks = 0, computeTicks = 0, reduceTicks = 0;
+        var swTotal = Stopwatch.StartNew();
 
-        void WorkerLoop(int workerId)
+        // 2. Ciclo principal de 365 días
+        for (int day = 1; day <= _config.Days; day++)
         {
-            var myBuf = buffers[workerId];
-            var desc = myBuf.Desc;
-            int localRows = desc.RowCount;
-            int localCols = desc.ColCount;
-            int stride = myBuf.Stride;
-            int rowStart = desc.RowStart;
-            int colStart = desc.ColStart;
-
-            long myHaloTicks = 0;
-            long myComputeTicks = 0;
-            long mySyncReduceTicks = 0;
-
-            for (int day = 1; day <= _config.Days; day++)
+            // FASE 1: Intercambio de ghost-cells (solo fila Norte y fila Sur con Buffer.BlockCopy)
+            long t0 = Stopwatch.GetTimestamp();
+            if (blockCount > 1)
             {
-                // =========================================================================
-                // FASE 1: INTERCAMBIO DE GHOST-CELLS (HALO EXCHANGE)
-                // Cada bloque llena sus 4 bordes fantasma y 4 esquinas fantasma leyendo
-                // exclusivamente el interior inmutable de 'Current' de sus bloques vecinos.
-                // =========================================================================
-                long t0 = Stopwatch.GetTimestamp();
-                ExchangeGhostCells(myBuf, buffers);
-                long t1 = Stopwatch.GetTimestamp();
-                myHaloTicks += (t1 - t0);
+                Parallel.For(0, blockCount, parallelOptions, b => ExchangeGhostCells(buffers[b], buffers));
+            }
+            long t1 = Stopwatch.GetTimestamp();
 
-                // =========================================================================
-                // FASE 2: ACTUALIZACIÓN LOCAL DEL BLOQUE Y CONTEO EN REGISTROS LOCALES
-                // =========================================================================
-                byte[] current = myBuf.Current;
-                byte[] next = myBuf.Next;
-
-                long localS = 0, localI = 0, localR = 0, localD = 0;
-                long localNewInf = 0, localNewRec = 0, localNewDie = 0;
-
-                for (int lr = 1; lr <= localRows; lr++)
+            // FASE 2: Actualización diaria de cada bloque en paralelo
+            int currentDay = day;
+            if (blockCount == 1)
+            {
+                partials[0] = UpdateBlock(buffers[0], currentDay);
+            }
+            else
+            {
+                Parallel.For(0, blockCount, parallelOptions, b =>
                 {
-                    int rowOff = lr * stride;
-                    int upOff = rowOff - stride;
-                    int downOff = rowOff + stride;
-                    int globalRow = rowStart + (lr - 1);
+                    partials[b] = UpdateBlock(buffers[b], currentDay);
+                });
+            }
+            long t2 = Stopwatch.GetTimestamp();
 
-                    for (int lc = 1; lc <= localCols; lc++)
-                    {
-                        int idx = rowOff + lc;
-                        byte state = current[idx];
+            // FASE 3: Intercambio O(1) de búferes + Reducción paralela en árbol binario
+            for (int b = 0; b < blockCount; b++)
+                buffers[b].Swap();
 
-                        if (state == CellState.Susceptible)
-                        {
-                            int k =
-                                (current[upOff + lc - 1] == CellState.Infected ? 1 : 0) +
-                                (current[upOff + lc] == CellState.Infected ? 1 : 0) +
-                                (current[upOff + lc + 1] == CellState.Infected ? 1 : 0) +
-                                (current[idx - 1] == CellState.Infected ? 1 : 0) +
-                                (current[idx + 1] == CellState.Infected ? 1 : 0) +
-                                (current[downOff + lc - 1] == CellState.Infected ? 1 : 0) +
-                                (current[downOff + lc] == CellState.Infected ? 1 : 0) +
-                                (current[downOff + lc + 1] == CellState.Infected ? 1 : 0);
+            var total = ParallelReducer.TreeReduce(partials, parallelOptions);
+            long t3 = Stopwatch.GetTimestamp();
 
-                            if (k > 0)
-                            {
-                                double u = FastRng.NextDouble(seed, day, globalRow, colStart + (lc - 1));
-                                if (u < infectProb[k])
-                                {
-                                    next[idx] = CellState.Infected;
-                                    localI++;
-                                    localNewInf++;
-                                }
-                                else
-                                {
-                                    next[idx] = CellState.Susceptible;
-                                    localS++;
-                                }
-                            }
-                            else
-                            {
-                                next[idx] = CellState.Susceptible;
-                                localS++;
-                            }
-                        }
-                        else if (state == CellState.Infected)
-                        {
-                            double u = FastRng.NextDouble(seed, day, globalRow, colStart + (lc - 1));
-                            if (u < pDie)
-                            {
-                                next[idx] = CellState.Dead;
-                                localD++;
-                                localNewDie++;
-                            }
-                            else if (u < pDiePlusRec)
-                            {
-                                next[idx] = CellState.Recovered;
-                                localR++;
-                                localNewRec++;
-                            }
-                            else
-                            {
-                                next[idx] = CellState.Infected;
-                                localI++;
-                            }
-                        }
-                        else if (state == CellState.Recovered)
-                        {
-                            next[idx] = CellState.Recovered;
-                            localR++;
-                        }
-                        else
-                        {
-                            next[idx] = CellState.Dead;
-                            localD++;
-                        }
-                    }
-                }
+            haloTicks += (t1 - t0);
+            computeTicks += (t2 - t1);
+            reduceTicks += (t3 - t2);
 
-                // Escribir acumulador parcial en el slot privado alineado a caché
-                partials[workerId].Susceptible = localS;
-                partials[workerId].Infected = localI;
-                partials[workerId].Recovered = localR;
-                partials[workerId].Dead = localD;
-                partials[workerId].NewInfections = localNewInf;
-                partials[workerId].NewRecovered = localNewRec;
-                partials[workerId].NewDeaths = localNewDie;
+            // Actualizar acumulados y R0 / Rt globales
+            cumulativeInfected += total.NewInfections;
+            double effectiveR = (prevInfected > 0 && removalRate > 0.0)
+                ? total.NewInfections / (prevInfected * removalRate)
+                : 0.0;
 
-                long t2 = Stopwatch.GetTimestamp();
-                myComputeTicks += (t2 - t1);
-
-                // =========================================================================
-                // FASE 3: BARRERA + INTERCAMBIO DE BÚFERES + REDUCCIÓN PARALELA EN ÁRBOL
-                // =========================================================================
-                // Barrera 1: garantiza que TODOS terminaron de leer 'Current' (Fase 1 y 2)
-                // y escribieron sus acumulados parciales antes de intercambiar búferes y reducir.
-                barrier?.SignalAndWait();
-
-                // Intercambio O(1) de referencias locales (seguro porque nadie lee 'Current' ahora)
-                myBuf.Swap();
-
-                // Reducción paralela en árbol binario O(log2 P)
-                ParallelReducer.TreeReduce(partials, workerId, workerCount, barrier);
-
-                // Solo el hilo 0 registra las estadísticas globales reducidas (acumulados y R_t / R0)
-                if (workerId == 0)
-                {
-                    ref readonly var total = ref partials[0];
-                    cumulativeInfected += total.NewInfections;
-
-                    double effectiveR = (prevInfected > 0 && removalRate > 0.0)
-                        ? total.NewInfections / (prevInfected * removalRate)
-                        : 0.0;
-
-                    if (day <= 25 && prevInfected > 0 && (total.Susceptible / totalPop) >= 0.90)
-                    {
-                        r0Numerator += total.NewInfections;
-                        r0Denominator += prevInfected * removalRate;
-                    }
-
-                    if (total.Infected > peakInfected)
-                    {
-                        peakInfected = total.Infected;
-                        peakDay = day;
-                    }
-
-                    var stats = new DailyStats(
-                        Day: day,
-                        Susceptible: total.Susceptible,
-                        Infected: total.Infected,
-                        Recovered: total.Recovered,
-                        Dead: total.Dead,
-                        NewInfections: total.NewInfections,
-                        NewRecovered: total.NewRecovered,
-                        NewDeaths: total.NewDeaths,
-                        CumulativeInfected: cumulativeInfected,
-                        EffectiveR: effectiveR
-                    );
-                    history[day] = stats;
-                    prevInfected = total.Infected;
-
-                    if (onSnapshot is not null && snapshotInterval > 0 && (day % snapshotInterval == 0 || day == _config.Days))
-                    {
-                        onSnapshot(day, AssembleGlobalGrid(buffers, rows, cols), rows, cols, stats);
-                    }
-                }
-
-                // Si hubo snapshot en este día, esperar a que hilo 0 termine de leer los buffers antes de iniciar el día siguiente
-                if (onSnapshot is not null && snapshotInterval > 0 && (day % snapshotInterval == 0 || day == _config.Days))
-                {
-                    barrier?.SignalAndWait();
-                }
-
-                long t3 = Stopwatch.GetTimestamp();
-                mySyncReduceTicks += (t3 - t2);
+            if (day <= 25 && prevInfected > 0 && (total.Susceptible / totalPop) >= 0.90)
+            {
+                r0Num += total.NewInfections;
+                r0Den += prevInfected * removalRate;
             }
 
-            haloTicks[workerId] = myHaloTicks;
-            computeTicks[workerId] = myComputeTicks;
-            syncReduceTicks[workerId] = mySyncReduceTicks;
-        }
-
-        var sw = Stopwatch.StartNew();
-
-        if (workerCount == 1)
-        {
-            WorkerLoop(0);
-        }
-        else
-        {
-            var threads = new Thread[workerCount - 1];
-            for (int w = 1; w < workerCount; w++)
+            if (total.Infected > peakInfected)
             {
-                int id = w;
-                threads[w - 1] = new Thread(() => WorkerLoop(id))
-                {
-                    IsBackground = true,
-                    Name = $"SirdWorker-{id}"
-                };
-                threads[w - 1].Start();
+                peakInfected = total.Infected;
+                peakDay = day;
             }
 
-            // El hilo principal actúa como trabajador 0
-            WorkerLoop(0);
+            var stats = new DailyStats(
+                day, total.Susceptible, total.Infected, total.Recovered, total.Dead,
+                total.NewInfections, total.NewRecovered, total.NewDeaths,
+                cumulativeInfected, effectiveR);
 
-            for (int i = 0; i < threads.Length; i++)
-            {
-                threads[i].Join();
-            }
+            history[day] = stats;
+            prevInfected = total.Infected;
+
+            if (onSnapshot is not null && snapshotInterval > 0 && (day % snapshotInterval == 0 || day == _config.Days))
+                onSnapshot(day, AssembleGlobalGrid(buffers, rows, cols), rows, cols, stats);
         }
 
-        sw.Stop();
-
-        double ticksToMs = 1000.0 / Stopwatch.Frequency;
-        double avgHaloMs = haloTicks.Average() * ticksToMs;
-        double avgComputeMs = computeTicks.Average() * ticksToMs;
-        double avgSyncReduceMs = syncReduceTicks.Average() * ticksToMs;
-
-        double empiricalR0 = r0Denominator > 0.0 ? r0Numerator / r0Denominator : 0.0;
+        swTotal.Stop();
+        double toMs = 1000.0 / Stopwatch.Frequency;
 
         return new ParallelRunResult
         {
             Config = _config,
-            Cores = workerCount,
-            BlockRows = blockRows,
-            BlockCols = blockCols,
+            Cores = cores,
+            BlockCount = blockCount,
             FinalGrid = AssembleGlobalGrid(buffers, rows, cols),
             History = history,
-            EmpiricalR0 = empiricalR0,
+            EmpiricalR0 = r0Den > 0.0 ? r0Num / r0Den : 0.0,
             Timings = new PhaseTimings(
-                TotalMs: sw.Elapsed.TotalMilliseconds,
-                HaloExchangeMs: avgHaloMs,
-                ComputeMs: avgComputeMs,
-                SyncAndReduceMs: avgSyncReduceMs
-            ),
+                TotalMs: swTotal.Elapsed.TotalMilliseconds,
+                HaloExchangeMs: haloTicks * toMs,
+                ComputeMs: computeTicks * toMs,
+                ReduceMs: reduceTicks * toMs),
             PeakInfected = peakInfected,
             PeakDay = peakDay
         };
     }
 
     /// <summary>
-    /// Copia las filas, columnas y esquinas fronterizas de los bloques vecinos hacia
-    /// las ghost-cells del bloque actual.
+    /// Copia la última fila interior del vecino Norte en nuestra fila fantasma 0,
+    /// y la primera fila interior del vecino Sur en nuestra fila fantasma (RowCount + 1).
     /// </summary>
     private static void ExchangeGhostCells(BlockBuffer myBuf, BlockBuffer[] all)
     {
         var d = myBuf.Desc;
-        int lr = d.RowCount;
-        int lc = d.ColCount;
-        int s = myBuf.Stride;
-        byte[] dst = myBuf.Current;
+        int stride = myBuf.Stride;
 
-        // 1. Borde Norte (fila fantasma 0 <- última fila interior del vecino Norte)
         if (d.NorthId >= 0)
         {
-            var nb = all[d.NorthId];
-            int srcOff = nb.Desc.RowCount * nb.Stride + 1;
-            Buffer.BlockCopy(nb.Current, srcOff, dst, 1, lc);
+            var north = all[d.NorthId];
+            Buffer.BlockCopy(north.Current, north.Desc.RowCount * stride + 1, myBuf.Current, 1, d.ColCount);
         }
 
-        // 2. Borde Sur (fila fantasma lr+1 <- primera fila interior del vecino Sur)
         if (d.SouthId >= 0)
         {
-            var nb = all[d.SouthId];
-            int srcOff = 1 * nb.Stride + 1;
-            Buffer.BlockCopy(nb.Current, srcOff, dst, (lr + 1) * s + 1, lc);
+            var south = all[d.SouthId];
+            Buffer.BlockCopy(south.Current, 1 * stride + 1, myBuf.Current, (d.RowCount + 1) * stride + 1, d.ColCount);
         }
+    }
 
-        // 3. Borde Oeste (columna fantasma 0 <- última columna interior del vecino Oeste)
-        if (d.WestId >= 0)
+    /// <summary>
+    /// Actualiza todas las celdas interiores de un bloque para el día indicado y devuelve sus totales locales.
+    /// </summary>
+    private BlockDailyPartial UpdateBlock(BlockBuffer buf, int day)
+    {
+        var desc = buf.Desc;
+        int localRows = desc.RowCount;
+        int cols = desc.ColCount;
+        int stride = buf.Stride;
+        int rowStart = desc.RowStart;
+
+        byte[] current = buf.Current;
+        byte[] next = buf.Next;
+        double[] infectProb = _infectProbByNeighbors;
+        double pDie = _config.PDie;
+        double pDiePlusRec = _config.PDie + _config.PRecover;
+        ulong seed = _config.Seed;
+
+        var local = new BlockDailyPartial();
+
+        for (int lr = 1; lr <= localRows; lr++)
         {
-            var nb = all[d.WestId];
-            byte[] src = nb.Current;
-            int nbStride = nb.Stride;
-            int nbLastCol = nb.Desc.ColCount;
-            for (int r = 1; r <= lr; r++)
+            int rowOff = lr * stride;
+            int upOff = rowOff - stride;
+            int downOff = rowOff + stride;
+            int globalRow = rowStart + (lr - 1);
+
+            for (int c = 1; c <= cols; c++)
             {
-                dst[r * s] = src[r * nbStride + nbLastCol];
+                int idx = rowOff + c;
+                byte state = current[idx];
+
+                if (state == CellState.Susceptible)
+                {
+                    int k =
+                        (current[upOff + c - 1] == CellState.Infected ? 1 : 0) +
+                        (current[upOff + c] == CellState.Infected ? 1 : 0) +
+                        (current[upOff + c + 1] == CellState.Infected ? 1 : 0) +
+                        (current[idx - 1] == CellState.Infected ? 1 : 0) +
+                        (current[idx + 1] == CellState.Infected ? 1 : 0) +
+                        (current[downOff + c - 1] == CellState.Infected ? 1 : 0) +
+                        (current[downOff + c] == CellState.Infected ? 1 : 0) +
+                        (current[downOff + c + 1] == CellState.Infected ? 1 : 0);
+
+                    if (k > 0 && FastRng.NextDouble(seed, day, globalRow, c - 1) < infectProb[k])
+                    {
+                        next[idx] = CellState.Infected;
+                        local.Infected++;
+                        local.NewInfections++;
+                    }
+                    else
+                    {
+                        next[idx] = CellState.Susceptible;
+                        local.Susceptible++;
+                    }
+                }
+                else if (state == CellState.Infected)
+                {
+                    double u = FastRng.NextDouble(seed, day, globalRow, c - 1);
+                    if (u < pDie)
+                    {
+                        next[idx] = CellState.Dead;
+                        local.Dead++;
+                        local.NewDeaths++;
+                    }
+                    else if (u < pDiePlusRec)
+                    {
+                        next[idx] = CellState.Recovered;
+                        local.Recovered++;
+                        local.NewRecovered++;
+                    }
+                    else
+                    {
+                        next[idx] = CellState.Infected;
+                        local.Infected++;
+                    }
+                }
+                else if (state == CellState.Recovered)
+                {
+                    next[idx] = CellState.Recovered;
+                    local.Recovered++;
+                }
+                else
+                {
+                    next[idx] = CellState.Dead;
+                    local.Dead++;
+                }
             }
         }
 
-        // 4. Borde Este (columna fantasma lc+1 <- primera columna interior del vecino Este)
-        if (d.EastId >= 0)
-        {
-            var nb = all[d.EastId];
-            byte[] src = nb.Current;
-            int nbStride = nb.Stride;
-            for (int r = 1; r <= lr; r++)
-            {
-                dst[r * s + lc + 1] = src[r * nbStride + 1];
-            }
-        }
-
-        // 5. Las 4 esquinas fantasma (necesarias para vecindad de Moore de 8 vecinos)
-        if (d.NorthWestId >= 0)
-        {
-            var nb = all[d.NorthWestId];
-            dst[0] = nb.Current[nb.Desc.RowCount * nb.Stride + nb.Desc.ColCount];
-        }
-        if (d.NorthEastId >= 0)
-        {
-            var nb = all[d.NorthEastId];
-            dst[lc + 1] = nb.Current[nb.Desc.RowCount * nb.Stride + 1];
-        }
-        if (d.SouthWestId >= 0)
-        {
-            var nb = all[d.SouthWestId];
-            dst[(lr + 1) * s] = nb.Current[1 * nb.Stride + nb.Desc.ColCount];
-        }
-        if (d.SouthEastId >= 0)
-        {
-            var nb = all[d.SouthEastId];
-            dst[(lr + 1) * s + lc + 1] = nb.Current[1 * nb.Stride + 1];
-        }
+        return local;
     }
 
     private static byte[] AssembleGlobalGrid(BlockBuffer[] buffers, int rows, int cols)
@@ -570,11 +408,7 @@ public sealed class SirdParallelEngine
         {
             var d = buf.Desc;
             for (int lr = 0; lr < d.RowCount; lr++)
-            {
-                int srcOff = (lr + 1) * buf.Stride + 1;
-                int dstOff = (d.RowStart + lr) * cols + d.ColStart;
-                Buffer.BlockCopy(buf.Current, srcOff, global, dstOff, d.ColCount);
-            }
+                Buffer.BlockCopy(buf.Current, (lr + 1) * buf.Stride + 1, global, (d.RowStart + lr) * cols, cols);
         }
         return global;
     }
